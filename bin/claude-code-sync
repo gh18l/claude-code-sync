@@ -323,16 +323,21 @@ def _prompt_conflicts(conflicts: dict) -> dict:
     for unit, c in conflicts.items():
         print(f"\n{_unit_display(unit)} has conflicts:")
         print(f"  {c['overwrite']} files already exist locally, {c['new']} would be newly added")
-        print(f"  [a] use archive version (overwrite local)  [default]")
+        print(f"  [a] use archive version for conflicts (overwrite local)")
         print(f"  [b] keep local version for conflicts (only add new files)")
         print(f"  [c] skip this {unit[0]} entirely")
-        answer = input("  choose [a/b/c]: ").strip().lower()
-        if answer == "b":
-            policies[unit] = "new-only"
-        elif answer == "c":
-            policies[unit] = "skip"
-        else:
-            policies[unit] = "overwrite"
+        while True:
+            answer = input("  choose [a/b/c]: ").strip().lower()
+            if answer == "a":
+                policies[unit] = "overwrite"
+                break
+            if answer == "b":
+                policies[unit] = "new-only"
+                break
+            if answer == "c":
+                policies[unit] = "skip"
+                break
+            print("  please type a, b, or c")
     return policies
 
 

@@ -1,35 +1,39 @@
 # claude-code-sync
 
-Move your Claude Code setup between machines with one command. Package your skills, installed plugins, project memory, and conversation history into a single tarball — transfer it however you like — then import it on the other machine with a preview-and-confirm workflow.
+Move your Claude Code setup between machines in one command. Packs skills, installed plugins, project memory, and conversation history into a single tarball; imports with a preview-and-confirm workflow and a full backup of `~/.claude/` beforehand.
+
+Python stdlib only — no cloud, no account, no dependencies.
 
 ## Why
 
-`git push`ing a project only carries that project's own `CLAUDE.md` and `.claude/`. It leaves behind the two things that hurt most to lose:
+`git push` only carries a project's own `CLAUDE.md` and `.claude/`. It leaves behind:
 
-- **Global skills and installed plugins** — stored in `~/.claude/skills/` and `~/.claude/plugins/`, outside any project
-- **Per-project auto-memory and conversation history** — stored in `~/.claude/projects/<encoded-abs-path>/`, also outside the project tree
+- Global skills and installed plugins (`~/.claude/skills/`, `~/.claude/plugins/`)
+- Per-project auto-memory and conversation history (`~/.claude/projects/<encoded>/`)
 
-`claude-code-sync` handles exactly that gap. Zero dependencies (Python stdlib only), no cloud, no account — just pack and unpack.
+`claude-code-sync` handles exactly that gap.
 
 ## Install
 
 ```bash
-git clone <this-repo> ~/claude-code-sync
+git clone https://github.com/gh18l/claude-code-sync.git ~/claude-code-sync
 ```
 
-Then either run Claude Code with the plugin loaded ad-hoc:
+Load it into Claude Code per session:
 
 ```bash
 claude --plugin-dir ~/claude-code-sync
 ```
 
-or install it permanently from inside Claude Code:
+Make it default with a shell alias:
 
-```
-/plugin install ~/claude-code-sync
+```bash
+alias claude='claude --plugin-dir ~/claude-code-sync'
 ```
 
-When the plugin is active, `claude-code-sync` is on `PATH` automatically. You can also run the script directly from any shell:
+(Marketplace-based permanent install is on the roadmap.)
+
+The CLI also works standalone without Claude Code:
 
 ```bash
 ~/claude-code-sync/bin/claude-code-sync --help
@@ -37,137 +41,66 @@ When the plugin is active, `claude-code-sync` is on `PATH` automatically. You ca
 
 ## Quick start
 
-**On machine A (source):**
+On the source machine:
 
 ```bash
 claude-code-sync export
-# => claude-code-sync-<host>-<timestamp>.tar.gz in the current directory
+# → claude-code-sync-<host>-<timestamp>.tar.gz
 ```
 
-Transfer the tarball however you like — AirDrop, `scp`, USB, cloud drive.
-
-**On machine B (target):**
+Transfer the tarball however you like (AirDrop, `scp`, USB, cloud drive). On the target:
 
 ```bash
-claude-code-sync import claude-code-sync-<host>-<timestamp>.tar.gz
+claude-code-sync import <file>.tar.gz
 ```
 
-The importer:
-1. prints a summary and asks you what to do with any project paths that don't match locally,
-2. prompts for each skill/plugin/project where local files would be overwritten,
-3. prints the final change plan and waits for `y`,
-4. backs up your existing `~/.claude/` to `~/.claude.bak-<timestamp>/`,
-5. applies the changes.
+The importer previews changes, asks about any mismatched paths or conflicts, backs up your existing `~/.claude/`, then applies the changes. Restart Claude Code after to pick up new skills and plugins.
 
-Restart Claude Code so it picks up the new skills and plugins.
+Inside Claude Code, use the slash commands `/claude-code-sync:export` and `/claude-code-sync:import <file>` — same behavior, with `AskUserQuestion` prompts.
 
-## Export
+## What gets packed
+
+Whitelist only — nothing outside this list ever enters the tarball.
+
+**Global** (`~/.claude/`): `skills/`, `plugins/`
+**Per project** (`~/.claude/projects/<encoded>/`): `memory/`, `MEMORY.md`, conversation `*.jsonl` files (skip with `--no-history`)
+
+Credentials, caches, session state, shell history, and machine-local settings are always excluded.
+
+### Export flags
 
 ```bash
 claude-code-sync export                              # everything (default)
 claude-code-sync export --global                     # only skills + plugins
-claude-code-sync export --project /path/to/proj      # one project by abs path
-claude-code-sync export --all --no-history           # everything except conversation .jsonl files
+claude-code-sync export --project /path/to/proj      # one project
+claude-code-sync export --all --no-history           # skip conversation .jsonl
 claude-code-sync export -o ~/Desktop/snapshot.tar.gz # custom output path
 ```
 
-Inside Claude Code: `/claude-code-sync:export [args]` — same flags.
-
-## Import
-
-Interactive in a terminal (recommended):
-
-```bash
-claude-code-sync import path/to/file.tar.gz
-```
-
-Non-interactive (for scripts or the slash-command layer):
-
-```bash
-claude-code-sync import --yes \
-  "--remap=-Users-alice-code-foo=/Users/bob/work/foo" \
-  "--skip=-Users-alice-scratch" \
-  --skill-conflict=seo=new-only \
-  --plugin-conflict=claude-plugins-official/feature-dev=skip \
-  file.tar.gz
-```
-
-Inside Claude Code: `/claude-code-sync:import <file>` — walks you through remaps and conflicts via `AskUserQuestion`, then applies.
-
-To inspect what would happen without touching anything:
-
-```bash
-claude-code-sync import --plan file.tar.gz
-# prints a JSON summary of the manifest, any projects needing path input,
-# and any conflicting skills/plugins/projects
-```
-
-## What gets packed
-
-Whitelist approach — nothing outside this list ever makes it into the tarball:
-
-**Global (root of `~/.claude/`)**
-- `skills/` — your global skill folders
-- `plugins/` — installed plugins (including their marketplace metadata)
-
-**Per project (`~/.claude/projects/<encoded>/`)**
-- `memory/` — auto-memory files
-- `MEMORY.md` — memory index
-- `*.jsonl` — conversation history (omitted with `--no-history`)
-
-**Always excluded** (even if present in `~/.claude/`): credentials, caches, backups, debug/telemetry, session state, shell history, machine-local settings (`settings.local.json`).
-
 ## Path remapping
 
-Claude Code stores project data under `~/.claude/projects/<encoded>/`, where the encoding is `/a/b/c` → `-a-b-c`. If you move the same project across machines with a different username or location — e.g. `/Users/alice/code/foo` on A, `/Users/bob/work/foo` on B — the encoded directory name doesn't match, and your memory/history would land in an orphaned directory.
+Claude Code stores project data at `~/.claude/projects/<encoded>/`, where `/a/b/c` encodes to `-a-b-c`. If the same project lives at a different path on the target machine, the import will ask where it should go. A username-only difference (`/Users/A/...` → `/Users/B/...`) is auto-suggested; otherwise you type the local absolute path, or skip the project.
 
-On import, any project whose target directory doesn't exist locally triggers a prompt:
-
-```
-project from source: /Users/alice/code/foo
-  (encoded dir: -Users-alice-code-foo)
-  enter local abs path for this project (Enter=keep as-is, '-' to skip):
-```
-
-- Enter a new absolute path — your memory and conversations land there
-- Press Enter — keep the source path as-is (only useful if you'll clone the project to that path later)
-- Type `-` — skip this project entirely
-
-When the only difference is the username (`/Users/alice/...` → `/Users/bob/...`), `claude-code-sync` auto-suggests the remap and you just press Enter to accept.
-
-From the CLI or slash command, remaps are declarative:
+Non-interactive equivalents (encoded names start with `-`, so always use the `--flag=value` form):
 
 ```bash
 --remap=<encoded-source>=<abs-local-path>
 --skip=<encoded-source>
 ```
 
-**Note**: encoded project names start with `-`, so use the `--remap=<value>` form (with `=`), otherwise argparse will treat the value as a flag.
-
 ## Conflicts
 
-If the archive would overwrite existing files on the target machine, `claude-code-sync` detects the conflict at the unit level and asks you what to do. A **unit** is one of:
-
-- a **project** (`projects/<encoded>/`)
-- a **skill** (`skills/<name>/`)
-- a **plugin** (`plugins/marketplaces/<marketplace>/plugins/<name>/`)
-
-For each conflicting unit, choose:
+A **unit** is one project, one skill, or one plugin. When the archive contains a unit that already exists locally with overlapping files, the importer asks per unit — nothing is chosen for you:
 
 | Policy | Effect |
 |---|---|
-| `overwrite` (default) | Archive wins — replace local files in this unit. Local-only files within the same unit are **kept** |
-| `new-only` | Keep local files where they collide; still add files the archive has that you don't |
-| `skip` | Don't touch this unit at all |
+| `overwrite` | Use the incoming version for colliding files; local-only files in the unit are kept |
+| `new-only` | Keep local versions on collision; still add files the archive has that you don't |
+| `skip` | Leave this unit untouched |
 
-```
-skill "seo" has conflicts:
-  9 files already exist locally, 0 would be newly added
-  [a] use archive version (overwrite local)  [default]
-  [b] keep local version for conflicts (only add new files)
-  [c] skip this skill entirely
-  choose [a/b/c]:
-```
+In interactive mode you pick a/b/c for each conflicted unit. In non-interactive mode (`--yes`), every conflicted unit must be covered by a `--*-conflict=` flag or the import aborts before touching anything.
+
+Nothing is ever deleted — every import is a per-file merge, and the pre-change backup of `~/.claude/` lets you revert wholesale.
 
 Non-interactive flags (repeatable):
 
@@ -177,79 +110,35 @@ Non-interactive flags (repeatable):
 --plugin-conflict=<marketplace>/<name>=<policy>
 ```
 
-Top-level files under `plugins/` (`blocklist.json`, `known_marketplaces.json`, etc.) are machine-local plugin registry state, not individual plugins — they follow plain archive-wins without per-unit choice.
+Top-level files under `plugins/` (`blocklist.json`, registry state, etc.) are not individual plugins — they follow `incoming` without per-unit choice.
 
 ## Safety
 
-Everything the importer does is reversible:
+- The full `~/.claude/` is copied to `~/.claude.bak-<timestamp>/` before any write. Multiple imports in the same second get `-1`, `-2` suffixes.
+- No delete step — import only adds and merges. Local-only files are always kept.
+- Import always previews and waits for `y/N` before touching anything.
+- `.credentials.json` is never packaged.
 
-- Before applying anything, the entire existing `~/.claude/` is copied to `~/.claude.bak-<timestamp>/`. Multiple imports in the same second get `-1`, `-2` suffixes.
-- Nothing is ever deleted. Import is a per-file merge — only creating new files and overwriting colliding ones; local-only files are always kept.
-- The importer stops and asks `y/N` before writing anything.
-- Credentials (`.credentials.json`) are never packaged, so importing on a new machine never bypasses the login step.
-
-If something goes wrong:
+To roll back:
 
 ```bash
-ls ~/.claude.bak-*                          # find the backup
-cp -r ~/.claude.bak-<ts>/skills/foo/ \
-      ~/.claude/skills/foo/                 # restore a single skill
-# or wholesale:
 rm -rf ~/.claude && mv ~/.claude.bak-<ts> ~/.claude
 ```
 
 Backups are not auto-deleted — clean them up when you're confident.
 
-## Common scenarios
+## Inspect without applying
 
-| Scenario | Command |
-|---|---|
-| First move to a new laptop, take everything | A: `claude-code-sync export` → B: `claude-code-sync import file.tar.gz`, overwrite all conflicts |
-| Share only your global skills, not projects | A: `claude-code-sync export --global` |
-| Carry one project's memory to another machine | A: `claude-code-sync export --project /path --no-history` |
-| Both machines have been used, don't stomp local edits | B: on import, pick `new-only` or `skip` for each conflicted unit |
-| Inspect a tarball without importing | `claude-code-sync import --plan file.tar.gz` |
-
-## CLI reference
-
-```
-claude-code-sync export [--global|--project PATH|--all] [--no-history] [-o FILE]
-claude-code-sync import FILE
-                   [-y|--yes]
-                   [--plan]
-                   [--remap=ENCODED=/abs/path ...]
-                   [--skip=ENCODED ...]
-                   [--project-conflict=ENCODED=POLICY ...]
-                   [--skill-conflict=NAME=POLICY ...]
-                   [--plugin-conflict=MARKETPLACE/NAME=POLICY ...]
-                   [-v|--verbose]
+```bash
+claude-code-sync import --plan <file>.tar.gz
 ```
 
-Run any subcommand with `--help` for full flag details.
-
-## Slash commands
-
-When the plugin is loaded inside Claude Code:
-
-- `/claude-code-sync:export [args]` — thin wrapper over the CLI; passes `$ARGUMENTS` through
-- `/claude-code-sync:import <file>` — runs `--plan` first, walks you through remap and conflict choices with `AskUserQuestion`, then applies
-
-Both skills set `disable-model-invocation: true` — they only run when you call them explicitly.
-
-## Requirements
-
-- Python 3.8+ (stdlib only; no pip install)
-- Claude Code (for the slash-command layer; the CLI works standalone)
-- Same encoding scheme assumed on both machines (Claude Code's project directory encoding hasn't changed across versions we've tested)
+Prints a JSON summary of the manifest and any path/conflict decisions needed.
 
 ## Status
 
-v0.1 — end-to-end migration works: export, diff (via `--plan`), import, conflict handling, path remap, backup.
+Early alpha. Tested on the author's own machines — end-to-end migration, path remap, conflict handling, and backup all work, but the tool has not been exercised across many environments. Please read the plan and keep the backup until you're confident.
 
-**Not yet in**:
-- True three-way merge for `MEMORY.md` (today, archive-wins or local-wins can desync memory files from the index)
-- Line-level diff of conflicting files (only unit-level choice for now)
-- Incremental sync (every export packs the whole selection)
-- Marketplace submission (install via `git clone` + `--plugin-dir` or local `/plugin install` for now)
+Not yet in: three-way merge for `MEMORY.md` (index can desync from memory files when policies differ), line-level diff, incremental sync, marketplace distribution.
 
-Contributions and issue reports welcome.
+Issues and contributions welcome.
