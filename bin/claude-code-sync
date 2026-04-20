@@ -1,0 +1,590 @@
+#!/usr/bin/env python3
+"""claude-code-sync: pack/unpack ~/.claude content for migration between machines."""
+
+import argparse
+import datetime as dt
+import json
+import os
+import platform
+import shutil
+import socket
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+HOME_CLAUDE = Path.home() / ".claude"
+MANIFEST_NAME = "claude-code-sync-manifest.json"
+SCHEMA_VERSION = 1
+
+GLOBAL_ALLOWLIST = [
+    "skills",
+    "plugins",
+]
+
+PROJECT_ALLOWLIST_WITHIN = ["memory", "MEMORY.md"]
+
+PROJECT_CONFLICT_POLICIES = ("overwrite", "new-only", "skip")
+HISTORY_SUFFIX = ".jsonl"
+
+ALWAYS_EXCLUDE = {
+    ".credentials.json",
+    "cache",
+    "paste-cache",
+    "backups",
+    "debug",
+    "downloads",
+    "file-history",
+    "history.jsonl",
+    "shell-snapshots",
+    "session-env",
+    "sessions",
+    "stats-cache.json",
+    "chrome",
+    "telemetry",
+    "settings.local.json",
+}
+
+
+def encode_project_path(abs_path: str) -> str:
+    """Replicate Claude Code's project dir encoding: /a/b/c -> -a-b-c."""
+    return abs_path.replace("/", "-")
+
+
+def decode_project_dir(encoded: str) -> str:
+    """Best-effort decode: -a-b-c -> /a/b/c. Lossy if path had '-' in it."""
+    return encoded.replace("-", "/")
+
+
+def find_projects(home_claude: Path):
+    proj_root = home_claude / "projects"
+    if not proj_root.is_dir():
+        return []
+    return sorted([p for p in proj_root.iterdir() if p.is_dir()])
+
+
+def collect_global_files(home_claude: Path):
+    """Yield (abs_path, arc_name) for global (non-project) files."""
+    for name in GLOBAL_ALLOWLIST:
+        src = home_claude / name
+        if not src.exists():
+            continue
+        if src.is_file():
+            yield src, f"home/{name}"
+        else:
+            for p in src.rglob("*"):
+                if p.is_file():
+                    rel = p.relative_to(home_claude)
+                    yield p, f"home/{rel}"
+
+
+def collect_project_files(home_claude: Path, project_dir: Path, include_history: bool):
+    """Yield (abs_path, arc_name) for a single project's syncable content."""
+    for item in project_dir.iterdir():
+        if item.name in ALWAYS_EXCLUDE:
+            continue
+        rel_inside = item.name
+        if item.is_file():
+            if item.suffix == HISTORY_SUFFIX:
+                if not include_history:
+                    continue
+            elif rel_inside not in PROJECT_ALLOWLIST_WITHIN:
+                continue
+            rel = item.relative_to(home_claude)
+            yield item, f"home/{rel}"
+        elif item.is_dir():
+            if rel_inside not in PROJECT_ALLOWLIST_WITHIN:
+                continue
+            for p in item.rglob("*"):
+                if p.is_file():
+                    rel = p.relative_to(home_claude)
+                    yield p, f"home/{rel}"
+
+
+def cmd_export(args):
+    if not HOME_CLAUDE.is_dir():
+        sys.exit(f"error: {HOME_CLAUDE} does not exist")
+
+    include_global = args.scope in ("global", "all")
+    include_projects = args.scope in ("all", "project")
+
+    selected_projects = []
+    if include_projects:
+        all_projects = find_projects(HOME_CLAUDE)
+        if args.scope == "project":
+            if not args.project:
+                sys.exit("error: --project requires a project name (encoded dir name or abs path)")
+            target = args.project
+            if target.startswith("/"):
+                target = encode_project_path(target)
+            match = [p for p in all_projects if p.name == target]
+            if not match:
+                print("available projects:")
+                for p in all_projects:
+                    print(f"  {p.name}  ->  {decode_project_dir(p.name)}")
+                sys.exit(f"error: project '{args.project}' not found")
+            selected_projects = match
+        else:
+            selected_projects = all_projects
+
+    entries = []
+    if include_global:
+        entries.extend(collect_global_files(HOME_CLAUDE))
+    for pd in selected_projects:
+        entries.extend(collect_project_files(HOME_CLAUDE, pd, include_history=not args.no_history))
+
+    if not entries:
+        sys.exit("error: nothing to export (check flags)")
+
+    timestamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    host = socket.gethostname().split(".")[0]
+    out_path = Path(args.output) if args.output else Path.cwd() / f"claude-code-sync-{host}-{timestamp}.tar.gz"
+
+    manifest = {
+        "schema": SCHEMA_VERSION,
+        "created_at": dt.datetime.now().isoformat(),
+        "source_host": host,
+        "source_user": os.environ.get("USER", "unknown"),
+        "source_home_claude": str(HOME_CLAUDE),
+        "platform": platform.platform(),
+        "scope": args.scope,
+        "include_history": not args.no_history,
+        "projects": [
+            {"encoded": p.name, "decoded": decode_project_dir(p.name)}
+            for p in selected_projects
+        ],
+        "file_count": len(entries),
+    }
+
+    print(f"packing {len(entries)} files -> {out_path}")
+    with tarfile.open(out_path, "w:gz") as tar:
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as mf:
+            json.dump(manifest, mf, indent=2)
+            mf_path = mf.name
+        try:
+            tar.add(mf_path, arcname=MANIFEST_NAME)
+        finally:
+            os.unlink(mf_path)
+        for src, arc in entries:
+            tar.add(src, arcname=arc)
+
+    size_mb = out_path.stat().st_size / (1024 * 1024)
+    print(f"done: {out_path} ({size_mb:.1f} MB, {len(entries)} files)")
+    if selected_projects:
+        print(f"projects: {', '.join(p.name for p in selected_projects)}")
+
+
+def _classify(dest: Path) -> str:
+    if not dest.exists():
+        return "new"
+    try:
+        if dest.is_file():
+            return "overwrite"
+    except OSError:
+        pass
+    return "overwrite"
+
+
+def _plan_entries(tar: tarfile.TarFile, remap: dict, skip_encs: set):
+    plan = []
+    for member in tar.getmembers():
+        if not member.isfile():
+            continue
+        if member.name == MANIFEST_NAME:
+            continue
+        if not member.name.startswith("home/"):
+            continue
+        rel = member.name[len("home/"):]
+        parts = rel.split("/", 2)
+        if len(parts) >= 2 and parts[0] == "projects":
+            enc = parts[1]
+            if enc in skip_encs:
+                continue
+            new_enc = remap.get(enc, enc)
+            if new_enc != enc:
+                rel = f"projects/{new_enc}" + ("/" + parts[2] if len(parts) > 2 else "")
+        dest = HOME_CLAUDE / rel
+        plan.append((member, dest, _classify(dest)))
+    return plan
+
+
+def _remap_suggestion(proj: dict, current_user: str, source_user: str) -> str:
+    decoded = proj["decoded"]
+    if source_user and current_user and source_user != current_user:
+        cand = decoded.replace(f"/Users/{source_user}/", f"/Users/{current_user}/")
+        cand = cand.replace(f"/home/{source_user}/", f"/home/{current_user}/")
+        if cand != decoded:
+            return encode_project_path(cand)
+    return ""
+
+
+def _projects_needing_attention(manifest: dict):
+    """Return list of {encoded, decoded, suggestion} for projects whose target dir
+    does not yet exist on this machine."""
+    current_user = os.environ.get("USER", "")
+    source_user = manifest.get("source_user", "")
+    out = []
+    for proj in manifest.get("projects", []):
+        target_dir = HOME_CLAUDE / "projects" / proj["encoded"]
+        if target_dir.exists():
+            continue
+        out.append({
+            "encoded": proj["encoded"],
+            "decoded": proj["decoded"],
+            "suggestion": _remap_suggestion(proj, current_user, source_user),
+        })
+    return out
+
+
+def _prompt_remap(pending: list) -> dict:
+    remap = {}
+    for proj in pending:
+        enc = proj["encoded"]
+        decoded = proj["decoded"]
+        suggestion = proj["suggestion"]
+        print(f"\nproject from source: {decoded}")
+        print(f"  (encoded dir: {enc})")
+        if suggestion:
+            prompt = f"  map to current path [{decode_project_dir(suggestion)}] (Enter=accept, or type new abs path, '-' to skip): "
+        else:
+            prompt = f"  enter local abs path for this project (Enter=keep as-is, '-' to skip): "
+        answer = input(prompt).strip()
+        if answer == "-":
+            remap[enc] = None
+        elif not answer:
+            if suggestion:
+                remap[enc] = suggestion
+        elif answer.startswith("/"):
+            remap[enc] = encode_project_path(answer)
+        else:
+            print(f"  ignoring invalid input '{answer}', keeping as-is")
+    return remap
+
+
+def _parse_remap_flag(values: list) -> dict:
+    out = {}
+    for v in values or []:
+        if "=" not in v:
+            sys.exit(f"error: --remap expects ENCODED=/abs/path, got: {v}")
+        k, path = v.split("=", 1)
+        k = k.strip()
+        path = path.strip()
+        if not path.startswith("/"):
+            sys.exit(f"error: --remap target must be absolute path, got: {path}")
+        out[k] = encode_project_path(path)
+    return out
+
+
+def _unit_of(dest: Path):
+    """Return (type, name) for dest, or None if outside known units.
+
+    Units: ("project", encoded_dir) | ("skill", skill_dir) | ("plugin", plugin_dir)
+    """
+    try:
+        rel = dest.relative_to(HOME_CLAUDE)
+    except ValueError:
+        return None
+    parts = rel.parts
+    if len(parts) >= 2:
+        if parts[0] == "projects":
+            return ("project", parts[1])
+        if parts[0] == "skills":
+            return ("skill", parts[1])
+        if (parts[0] == "plugins"
+                and len(parts) >= 5
+                and parts[1] == "marketplaces"
+                and parts[3] == "plugins"):
+            return ("plugin", f"{parts[2]}/{parts[4]}")
+    return None
+
+
+def _unit_display(unit):
+    t, name = unit
+    if t == "project":
+        return f"project {decode_project_dir(name)}"
+    return f"{t} \"{name}\""
+
+
+def _detect_conflicts(plan):
+    """Return dict of (type, name) -> {'new': n, 'overwrite': m} only for units
+    with at least one overwrite."""
+    counts = {}
+    for _member, dest, status in plan:
+        unit = _unit_of(dest)
+        if unit is None:
+            continue
+        c = counts.setdefault(unit, {"new": 0, "overwrite": 0})
+        c[status] += 1
+    return {u: c for u, c in counts.items() if c["overwrite"] > 0}
+
+
+def _prompt_conflicts(conflicts: dict) -> dict:
+    policies = {}
+    for unit, c in conflicts.items():
+        print(f"\n{_unit_display(unit)} has conflicts:")
+        print(f"  {c['overwrite']} files already exist locally, {c['new']} would be newly added")
+        print(f"  [a] use archive version (overwrite local)  [default]")
+        print(f"  [b] keep local version for conflicts (only add new files)")
+        print(f"  [c] skip this {unit[0]} entirely")
+        answer = input("  choose [a/b/c]: ").strip().lower()
+        if answer == "b":
+            policies[unit] = "new-only"
+        elif answer == "c":
+            policies[unit] = "skip"
+        else:
+            policies[unit] = "overwrite"
+    return policies
+
+
+def _apply_conflict_policies(plan, policies: dict):
+    out = []
+    for entry in plan:
+        _member, dest, status = entry
+        unit = _unit_of(dest)
+        policy = policies.get(unit) if unit else None
+        if policy == "skip":
+            continue
+        if policy == "new-only" and status == "overwrite":
+            continue
+        out.append(entry)
+    return out
+
+
+def _parse_typed_conflict_flag(values: list, unit_type: str) -> dict:
+    """Parse --(project|skill|plugin)-conflict NAME=POLICY flags into a
+    dict keyed by (unit_type, name)."""
+    out = {}
+    for v in values or []:
+        if "=" not in v:
+            sys.exit(f"error: --{unit_type}-conflict expects NAME=POLICY, got: {v}")
+        name, policy = v.split("=", 1)
+        name = name.strip()
+        policy = policy.strip()
+        if policy not in PROJECT_CONFLICT_POLICIES:
+            sys.exit(f"error: policy must be one of {PROJECT_CONFLICT_POLICIES}, got: {policy}")
+        out[(unit_type, name)] = policy
+    return out
+
+
+def cmd_import(args):
+    archive = Path(args.file)
+    if not archive.is_file():
+        sys.exit(f"error: {archive} not found")
+
+    with tarfile.open(archive, "r:*") as tar:
+        try:
+            mf_member = tar.getmember(MANIFEST_NAME)
+            mf_data = tar.extractfile(mf_member).read()
+            manifest = json.loads(mf_data)
+        except KeyError:
+            sys.exit("error: archive missing manifest — not a claude-code-sync file?")
+
+        cli_remap = _parse_remap_flag(args.remap)
+        skip_encs = set(args.skip or [])
+        cli_policies = {}
+        cli_policies.update(_parse_typed_conflict_flag(args.project_conflict, "project"))
+        cli_policies.update(_parse_typed_conflict_flag(args.skill_conflict, "skill"))
+        cli_policies.update(_parse_typed_conflict_flag(args.plugin_conflict, "plugin"))
+        pending = _projects_needing_attention(manifest)
+        pending_unresolved = [p for p in pending
+                              if p["encoded"] not in cli_remap
+                              and p["encoded"] not in skip_encs]
+
+        if args.plan:
+            plan_projects = []
+            for p in pending:
+                enc = p["encoded"]
+                if enc in skip_encs:
+                    resolution = "skip"
+                    target = None
+                elif enc in cli_remap:
+                    resolution = "remap"
+                    target = decode_project_dir(cli_remap[enc])
+                elif p["suggestion"]:
+                    resolution = "needs-input"
+                    target = decode_project_dir(p["suggestion"])
+                else:
+                    resolution = "needs-input"
+                    target = None
+                plan_projects.append({
+                    "encoded": enc,
+                    "source_path": p["decoded"],
+                    "suggested_target": target,
+                    "resolution": resolution,
+                })
+            plan = _plan_entries(tar, cli_remap, skip_encs)
+            raw_conflicts = _detect_conflicts(plan)
+
+            def _conflict_entry(unit, c):
+                t, name = unit
+                base = {
+                    "name": name,
+                    "overwrite_count": c["overwrite"],
+                    "new_count": c["new"],
+                    "preset_policy": cli_policies.get(unit),
+                }
+                if t == "project":
+                    base["target_encoded"] = name
+                    base["target_path"] = decode_project_dir(name)
+                return base
+
+            projects_conflicts = [_conflict_entry(u, c) for u, c in raw_conflicts.items() if u[0] == "project"]
+            skills_conflicts = [_conflict_entry(u, c) for u, c in raw_conflicts.items() if u[0] == "skill"]
+            plugins_conflicts = [_conflict_entry(u, c) for u, c in raw_conflicts.items() if u[0] == "plugin"]
+
+            plan_filtered = _apply_conflict_policies(plan, cli_policies)
+            summary = {
+                "manifest": manifest,
+                "projects_needing_input": [p for p in plan_projects if p["resolution"] == "needs-input"],
+                "projects_resolved": [p for p in plan_projects if p["resolution"] != "needs-input"],
+                "projects_with_conflicts": projects_conflicts,
+                "skills_with_conflicts": skills_conflicts,
+                "plugins_with_conflicts": plugins_conflicts,
+                "file_counts": {
+                    "new": sum(1 for _, _, s in plan_filtered if s == "new"),
+                    "overwrite": sum(1 for _, _, s in plan_filtered if s == "overwrite"),
+                    "total_planned": len(plan_filtered),
+                },
+            }
+            print(json.dumps(summary, indent=2))
+            return
+
+        print("archive manifest:")
+        print(f"  source: {manifest.get('source_user')}@{manifest.get('source_host')}")
+        print(f"  created: {manifest.get('created_at')}")
+        print(f"  scope: {manifest.get('scope')}  history: {manifest.get('include_history')}")
+        print(f"  files: {manifest.get('file_count')}")
+
+        remap = dict(cli_remap)
+        if pending_unresolved:
+            if args.yes or not sys.stdin.isatty():
+                sys.exit(
+                    "error: projects need path remap but cannot prompt (stdin non-tty or --yes).\n"
+                    "  Pass --remap ENCODED=/abs/path or --skip ENCODED for each:\n    "
+                    + "\n    ".join(p["encoded"] for p in pending_unresolved)
+                )
+            raw = _prompt_remap(pending_unresolved)
+            skip_encs |= {k for k, v in raw.items() if v is None}
+            remap.update({k: v for k, v in raw.items() if v is not None})
+
+        plan = _plan_entries(tar, remap, skip_encs)
+
+        conflicts = _detect_conflicts(plan)
+        policies = dict(cli_policies)
+        unresolved_conflicts = {e: c for e, c in conflicts.items() if e not in policies}
+        if unresolved_conflicts:
+            if args.yes or not sys.stdin.isatty():
+                missing = ["  --" + u[0] + f"-conflict={u[1]}=<policy>" for u in unresolved_conflicts]
+                sys.exit(
+                    "error: units have local conflicts but cannot prompt (stdin non-tty or --yes).\n"
+                    "  Pass one of these flags for each:\n"
+                    + "\n".join(missing)
+                )
+            policies.update(_prompt_conflicts(unresolved_conflicts))
+
+        plan = _apply_conflict_policies(plan, policies)
+
+        new_count = sum(1 for _, _, s in plan if s == "new")
+        ow_count = sum(1 for _, _, s in plan if s == "overwrite")
+
+        print(f"\nchange plan: {new_count} new, {ow_count} overwrite, 0 delete")
+        if policies:
+            print("  per-unit policies:")
+            for unit, pol in policies.items():
+                print(f"    {_unit_display(unit)}: {pol}")
+        if args.verbose:
+            for _, dest, status in plan:
+                mark = "+" if status == "new" else "~"
+                print(f"  {mark} {dest}")
+        else:
+            print("  (pass --verbose to list every file)")
+
+        if not args.yes:
+            answer = input("\nproceed? [y/N] ").strip().lower()
+            if answer not in ("y", "yes"):
+                print("aborted.")
+                return
+
+        if HOME_CLAUDE.exists():
+            ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+            backup = HOME_CLAUDE.parent / f".claude.bak-{ts}"
+            n = 1
+            while backup.exists():
+                backup = HOME_CLAUDE.parent / f".claude.bak-{ts}-{n}"
+                n += 1
+            print(f"\nbacking up {HOME_CLAUDE} -> {backup}")
+            shutil.copytree(HOME_CLAUDE, backup, symlinks=True)
+        else:
+            HOME_CLAUDE.mkdir(parents=True)
+
+        print("applying changes...")
+        applied = 0
+        for member, dest, _status in plan:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            src_fh = tar.extractfile(member)
+            if src_fh is None:
+                continue
+            with open(dest, "wb") as out:
+                shutil.copyfileobj(src_fh, out)
+            if member.mode:
+                try:
+                    os.chmod(dest, member.mode)
+                except OSError:
+                    pass
+            applied += 1
+
+        print(f"done: {applied} files applied")
+        print("tip: restart Claude Code so it picks up new skills/configs")
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="claude-code-sync", description=__doc__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pe = sub.add_parser("export", help="pack ~/.claude into a tarball")
+    scope = pe.add_mutually_exclusive_group()
+    scope.add_argument("--global", dest="scope", action="store_const", const="global",
+                       help="global only (skills, configs, no projects)")
+    scope.add_argument("--project", metavar="NAME", help="a single project (encoded dir or abs path)")
+    scope.add_argument("--all", dest="scope", action="store_const", const="all",
+                       help="global + all projects (default)")
+    pe.set_defaults(scope="all")
+    pe.add_argument("--no-history", action="store_true",
+                    help="skip conversation .jsonl files (keeps memory)")
+    pe.add_argument("-o", "--output", help="output tarball path")
+    pe.set_defaults(func=cmd_export)
+
+    pi = sub.add_parser("import", help="unpack a claude-code-sync tarball into ~/.claude")
+    pi.add_argument("file", help="tarball path")
+    pi.add_argument("-y", "--yes", action="store_true", help="skip confirmation prompt")
+    pi.add_argument("--plan", action="store_true",
+                    help="print plan as JSON (including projects needing path input) and exit")
+    pi.add_argument("--remap", action="append", metavar="ENCODED=/abs/path",
+                    help="map a source project (by encoded dir name) to a local abs path; repeatable")
+    pi.add_argument("--skip", action="append", metavar="ENCODED",
+                    help="skip a source project by encoded dir name; repeatable")
+    pi.add_argument("--project-conflict", action="append", metavar="ENCODED=POLICY",
+                    dest="project_conflict",
+                    help="per-project conflict policy: overwrite|new-only|skip; repeatable")
+    pi.add_argument("--skill-conflict", action="append", metavar="NAME=POLICY",
+                    dest="skill_conflict",
+                    help="per-skill conflict policy: overwrite|new-only|skip; repeatable")
+    pi.add_argument("--plugin-conflict", action="append", metavar="NAME=POLICY",
+                    dest="plugin_conflict",
+                    help="per-plugin conflict policy: overwrite|new-only|skip; repeatable")
+    pi.add_argument("-v", "--verbose", action="store_true", help="list every file in the plan")
+    pi.set_defaults(func=cmd_import)
+
+    return p
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+    if hasattr(args, "project") and args.project and args.scope != "project":
+        args.scope = "project"
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
