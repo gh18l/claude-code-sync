@@ -98,6 +98,66 @@ def cmd_export(_args):
     print(f"  scope: global ({count} files, {size_mb:.1f} MB)")
 
 
+_WALK_SKIP_DIRS = {".git", ".hg", ".svn", "node_modules", ".venv", "venv",
+                   "__pycache__", ".tox", ".pytest_cache", ".mypy_cache",
+                   ".next", ".nuxt", "dist", "build", "target", ".cargo"}
+
+
+def _find_subprojects(project_dir: Path):
+    """Return [(rel_path: Path, meta_dir: Path), ...] for every Claude Code
+    project at or beneath project_dir. rel_path is relative to project_dir
+    (Path('.') for project_dir itself). Matches by re-encoding directory paths,
+    so it handles paths containing '-' correctly."""
+    projects_root = HOME_CLAUDE / "projects"
+    if not projects_root.is_dir():
+        return []
+    existing = {m.name: m for m in projects_root.iterdir() if m.is_dir()}
+    cwd_enc = encode_project_dir(project_dir)
+    out = []
+    if cwd_enc in existing:
+        out.append((Path("."), existing[cwd_enc]))
+
+    def walk(d: Path):
+        for child in d.iterdir():
+            if not child.is_dir() or child.is_symlink():
+                continue
+            if child.name in _WALK_SKIP_DIRS:
+                continue
+            enc = encode_project_dir(child)
+            if enc in existing:
+                out.append((child.relative_to(project_dir), existing[enc]))
+            walk(child)
+
+    try:
+        walk(project_dir)
+    except (OSError, PermissionError):
+        pass
+    return out
+
+
+def _add_metadata_for(tar: tarfile.TarFile, meta_dir: Path, arc_prefix: str) -> int:
+    count = 0
+    for top in PROJECT_ALLOWLIST:
+        p = meta_dir / top
+        if not p.exists():
+            continue
+        if p.is_file():
+            tar.add(p, arcname=f"{arc_prefix}{top}")
+            count += 1
+        else:
+            for f in p.rglob("*"):
+                if not f.is_file():
+                    continue
+                rel = f.relative_to(meta_dir)
+                tar.add(f, arcname=arc_prefix + str(rel))
+                count += 1
+    for f in meta_dir.glob(f"*{HISTORY_SUFFIX}"):
+        if f.is_file():
+            tar.add(f, arcname=arc_prefix + f.name)
+            count += 1
+    return count
+
+
 def _add_folder(tar: tarfile.TarFile, project_dir: Path, output_path: Path):
     src_count = 0
     for f in project_dir.rglob("*"):
@@ -112,28 +172,18 @@ def _add_folder(tar: tarfile.TarFile, project_dir: Path, output_path: Path):
         tar.add(f, arcname="source/" + str(rel), recursive=False)
         src_count += 1
 
+    subprojects = _find_subprojects(project_dir)
     meta_count = 0
-    proj_meta = HOME_CLAUDE / "projects" / encode_project_dir(project_dir)
-    if proj_meta.exists():
-        for top in PROJECT_ALLOWLIST:
-            p = proj_meta / top
-            if not p.exists():
-                continue
-            if p.is_file():
-                tar.add(p, arcname=f"metadata/{top}")
-                meta_count += 1
-            else:
-                for f in p.rglob("*"):
-                    if not f.is_file():
-                        continue
-                    rel = f.relative_to(proj_meta)
-                    tar.add(f, arcname="metadata/" + str(rel))
-                    meta_count += 1
-        for f in proj_meta.glob(f"*{HISTORY_SUFFIX}"):
-            if f.is_file():
-                tar.add(f, arcname="metadata/" + f.name)
-                meta_count += 1
-    return src_count, meta_count
+    sub_info = []
+    for rel, meta_dir in subprojects:
+        if rel == Path("."):
+            n = _add_metadata_for(tar, meta_dir, "metadata/")
+        else:
+            n = _add_metadata_for(tar, meta_dir, f"metadata-projects/{rel}/")
+        if n > 0:
+            sub_info.append({"rel_path": str(rel), "file_count": n})
+            meta_count += n
+    return src_count, meta_count, sub_info
 
 
 def cmd_export_folder(_args):
@@ -148,9 +198,10 @@ def cmd_export_folder(_args):
         tmp_path = Path(tmp.name)
     try:
         with tarfile.open(tmp_path, "w:gz") as tar:
-            src_count, meta_count = _add_folder(tar, project_dir, out)
+            src_count, meta_count, sub_info = _add_folder(tar, project_dir, out)
             manifest["source_file_count"] = src_count
             manifest["metadata_file_count"] = meta_count
+            manifest["subprojects"] = sub_info
             _write_manifest(tar, manifest)
         shutil.move(str(tmp_path), str(out))
     finally:
@@ -160,6 +211,11 @@ def cmd_export_folder(_args):
     size_mb = out.stat().st_size / (1024 * 1024)
     print(f"done: {out}")
     print(f"  scope: folder '{basename}' ({src_count} source + {meta_count} metadata, {size_mb:.1f} MB)")
+    if len(sub_info) > 1 or (sub_info and sub_info[0]["rel_path"] != "."):
+        print(f"  projects packed: {len(sub_info)}")
+        for s in sub_info:
+            label = basename if s["rel_path"] == "." else f"{basename}/{s['rel_path']}"
+            print(f"    {label}  ({s['file_count']} files)")
 
 
 def _ensure_backup():
@@ -203,18 +259,33 @@ def _import_folder(tar: tarfile.TarFile, manifest: dict):
         sys.exit(f"error: {project_dir} already exists. cd to a different directory or remove it first.")
 
     src_members = [m for m in tar.getmembers() if m.isfile() and m.name.startswith("source/")]
-    meta_members = [m for m in tar.getmembers() if m.isfile() and m.name.startswith("metadata/")]
+    root_meta = [m for m in tar.getmembers() if m.isfile() and m.name.startswith("metadata/")]
+    sub_groups = {}
+    for m in tar.getmembers():
+        if not m.isfile() or not m.name.startswith("metadata-projects/"):
+            continue
+        rest = m.name[len("metadata-projects/"):]
+        rel, _, tail = rest.partition("/")
+        if not tail:
+            continue
+        sub_groups.setdefault(rel, []).append(m)
 
     project_dir.mkdir(parents=True)
     _extract_into(tar, src_members, "source/", project_dir)
     print(f"imported folder: {project_dir}  ({len(src_members)} source files)")
 
-    if meta_members:
+    if root_meta or sub_groups:
         _ensure_backup()
-        meta_dir = HOME_CLAUDE / "projects" / encode_project_dir(project_dir)
-        _extract_into(tar, meta_members, "metadata/", meta_dir)
+        if root_meta:
+            meta_dir = HOME_CLAUDE / "projects" / encode_project_dir(project_dir)
+            _extract_into(tar, root_meta, "metadata/", meta_dir)
+            print(f"  metadata: {meta_dir}  ({len(root_meta)} files)")
+        for rel, members in sub_groups.items():
+            sub_path = (project_dir / rel).resolve()
+            meta_dir = HOME_CLAUDE / "projects" / encode_project_dir(sub_path)
+            _extract_into(tar, members, f"metadata-projects/{rel}/", meta_dir)
+            print(f"  metadata: {meta_dir}  ({len(members)} files, project={basename}/{rel})")
         _mark_imported()
-        print(f"  metadata: {meta_dir}  ({len(meta_members)} files)")
 
 
 def cmd_import(args):

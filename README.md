@@ -27,7 +27,7 @@ The script drops a single file at `~/.local/bin/claude-code-sync` and tells you 
 When you run `import`:
 
 - **global tarball** → installs skills and plugins into `~/.claude/`.
-- **folder tarball** → creates `<basename>/` in the current directory and unpacks the source code there; the project's Claude memory + history go into `~/.claude/projects/<encoded>/` so `claude --resume` picks them up. **If `<basename>/` already exists, the command aborts without touching anything.**
+- **folder tarball** → creates `<basename>/` in the current directory and unpacks the source code there; the project's Claude memory + history go into `~/.claude/projects/<encoded>/` so `claude --resume` picks them up. If the source folder contained multiple Claude Code projects (nested anywhere inside), each one's memory and history is restored to its corresponding new location automatically. **If `<basename>/` already exists, the command aborts without touching anything.**
 
 Before any change to `~/.claude`, the existing `~/.claude` is snapshotted to `~/.claude.bak` (only the first time — subsequent imports do not re-snapshot, so the backup always reflects your pre-sync state). Run `claude-code-sync restore` any time to swap; `status` shows where you are.
 
