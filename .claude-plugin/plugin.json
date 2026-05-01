@@ -1,8 +1,0 @@
-{
-  "name": "claude-code-sync",
-  "description": "Package your Claude Code skills, memory, conversations, and configs into a single tarball for migration between machines.",
-  "version": "0.1.0",
-  "author": {
-    "name": "lll"
-  }
-}
