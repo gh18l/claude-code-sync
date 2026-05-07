@@ -7,6 +7,7 @@ import io
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import sys
@@ -31,8 +32,11 @@ PROJECT_ALLOWLIST = ["memory", "MEMORY.md"]
 HISTORY_SUFFIX = ".jsonl"
 
 
+_ENCODE_RE = re.compile(r"[^a-zA-Z0-9-]")
+
+
 def encode_project_dir(p: Path) -> str:
-    return str(p.resolve()).replace("/", "-")
+    return _ENCODE_RE.sub("-", str(p.resolve()))
 
 
 def now_stamp() -> str:
@@ -98,41 +102,86 @@ def cmd_export(_args):
     print(f"  scope: global ({count} files, {size_mb:.1f} MB)")
 
 
-_WALK_SKIP_DIRS = {".git", ".hg", ".svn", "node_modules", ".venv", "venv",
-                   "__pycache__", ".tox", ".pytest_cache", ".mypy_cache",
-                   ".next", ".nuxt", "dist", "build", "target", ".cargo"}
+def _read_recorded_cwd(meta_dir: Path):
+    """Return the recorded cwd string from the most recent .jsonl in meta_dir,
+    or None if none readable. Claude Code writes a 'cwd' field on system-type
+    lines near the start of each session log."""
+    try:
+        files = sorted(meta_dir.glob(f"*{HISTORY_SUFFIX}"),
+                       key=lambda f: f.stat().st_mtime, reverse=True)
+    except OSError:
+        return None
+    for f in files[:5]:
+        try:
+            with open(f, "r", encoding="utf-8", errors="replace") as fh:
+                for i, line in enumerate(fh):
+                    if i > 200:
+                        break
+                    try:
+                        obj = json.loads(line)
+                    except (json.JSONDecodeError, ValueError):
+                        continue
+                    cwd = obj.get("cwd") if isinstance(obj, dict) else None
+                    if cwd:
+                        return cwd
+        except OSError:
+            continue
+    return None
+
+
+def _meta_dir_mtime(meta_dir: Path) -> float:
+    try:
+        return max((f.stat().st_mtime for f in meta_dir.iterdir()
+                    if f.is_file()), default=0.0)
+    except OSError:
+        return 0.0
+
+
+def _scan_projects():
+    """Return [(meta_dir, recorded_cwd_or_None, mtime)] sorted by mtime desc."""
+    root = HOME_CLAUDE / "projects"
+    if not root.is_dir():
+        return []
+    items = []
+    for meta_dir in root.iterdir():
+        if not meta_dir.is_dir():
+            continue
+        items.append((meta_dir, _read_recorded_cwd(meta_dir), _meta_dir_mtime(meta_dir)))
+    items.sort(key=lambda t: t[2], reverse=True)
+    return items
 
 
 def _find_subprojects(project_dir: Path):
-    """Return [(rel_path: Path, meta_dir: Path), ...] for every Claude Code
-    project at or beneath project_dir. rel_path is relative to project_dir
-    (Path('.') for project_dir itself). Matches by re-encoding directory paths,
-    so it handles paths containing '-' correctly."""
-    projects_root = HOME_CLAUDE / "projects"
-    if not projects_root.is_dir():
-        return []
-    existing = {m.name: m for m in projects_root.iterdir() if m.is_dir()}
-    cwd_enc = encode_project_dir(project_dir)
+    """Return [(rel_path, meta_dir, recorded_cwd_or_None), ...] for every
+    Claude Code project whose recorded cwd is at-or-under project_dir.
+    Falls back to encoding-based match for the main dir when no .jsonl
+    is readable (e.g. brand-new project with only memory/ written)."""
+    project_resolved = project_dir.resolve()
     out = []
-    if cwd_enc in existing:
-        out.append((Path("."), existing[cwd_enc]))
-
-    def walk(d: Path):
-        for child in d.iterdir():
-            if not child.is_dir() or child.is_symlink():
+    seen_meta = set()
+    for meta_dir, cwd, _mtime in _scan_projects():
+        if not cwd:
+            continue
+        try:
+            cwd_resolved = Path(cwd).resolve()
+        except (OSError, RuntimeError):
+            continue
+        if cwd_resolved == project_resolved:
+            rel = Path(".")
+        else:
+            try:
+                rel = cwd_resolved.relative_to(project_resolved)
+            except ValueError:
                 continue
-            if child.name in _WALK_SKIP_DIRS:
-                continue
-            enc = encode_project_dir(child)
-            if enc in existing:
-                out.append((child.relative_to(project_dir), existing[enc]))
-            walk(child)
+        out.append((rel, meta_dir, cwd))
+        seen_meta.add(meta_dir.name)
 
-    try:
-        walk(project_dir)
-    except (OSError, PermissionError):
-        pass
-    return out
+    if not any(rel == Path(".") for rel, _, _ in out):
+        enc_dir = HOME_CLAUDE / "projects" / encode_project_dir(project_dir)
+        if enc_dir.is_dir() and enc_dir.name not in seen_meta:
+            out.insert(0, (Path("."), enc_dir, None))
+
+    return sorted(out, key=lambda t: str(t[0]))
 
 
 def _add_metadata_for(tar: tarfile.TarFile, meta_dir: Path, arc_prefix: str) -> int:
@@ -175,19 +224,41 @@ def _add_folder(tar: tarfile.TarFile, project_dir: Path, output_path: Path):
     subprojects = _find_subprojects(project_dir)
     meta_count = 0
     sub_info = []
-    for rel, meta_dir in subprojects:
-        if rel == Path("."):
-            n = _add_metadata_for(tar, meta_dir, "metadata/")
-        else:
-            n = _add_metadata_for(tar, meta_dir, f"metadata-projects/{rel}/")
+    for rel, meta_dir, recorded_cwd in subprojects:
+        prefix = "metadata/" if rel == Path(".") else f"metadata-projects/{rel}/"
+        n = _add_metadata_for(tar, meta_dir, prefix)
         if n > 0:
-            sub_info.append({"rel_path": str(rel), "file_count": n})
+            sub_info.append({
+                "rel_path": str(rel),
+                "file_count": n,
+                "recorded_cwd": recorded_cwd,
+                "source_meta_dir": meta_dir.name,
+            })
             meta_count += n
     return src_count, meta_count, sub_info
 
 
+def _print_available_projects(stream):
+    items = _scan_projects()
+    if not items:
+        stream.write("(no projects in ~/.claude/projects/)\n")
+        return
+    stream.write("\nrecently active Claude projects on this machine:\n")
+    for meta_dir, cwd, mtime in items[:10]:
+        ts = dt.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d") if mtime else "    -    "
+        label = cwd or f"<unreadable; encoded={meta_dir.name}>"
+        stream.write(f"  {ts}  {label}\n")
+
+
 def cmd_export_folder(_args):
     project_dir = Path.cwd().resolve()
+    subprojects = _find_subprojects(project_dir)
+    if not subprojects:
+        sys.stderr.write(f"error: no Claude Code history found at-or-under {project_dir}\n")
+        _print_available_projects(sys.stderr)
+        sys.stderr.write("\ncd to one of those paths and re-run.\n")
+        sys.exit(1)
+
     basename = project_dir.name
     out = (Path.cwd() / f"claude-code-sync-folder-{basename}-{now_stamp()}.tar.gz").resolve()
     manifest = manifest_base("folder")
@@ -211,11 +282,12 @@ def cmd_export_folder(_args):
     size_mb = out.stat().st_size / (1024 * 1024)
     print(f"done: {out}")
     print(f"  scope: folder '{basename}' ({src_count} source + {meta_count} metadata, {size_mb:.1f} MB)")
-    if len(sub_info) > 1 or (sub_info and sub_info[0]["rel_path"] != "."):
-        print(f"  projects packed: {len(sub_info)}")
-        for s in sub_info:
-            label = basename if s["rel_path"] == "." else f"{basename}/{s['rel_path']}"
-            print(f"    {label}  ({s['file_count']} files)")
+    print(f"  projects packed: {len(sub_info)}")
+    for s in sub_info:
+        label = basename if s["rel_path"] == "." else f"{basename}/{s['rel_path']}"
+        cwd = s.get("recorded_cwd")
+        suffix = f"  [recorded cwd: {cwd}]" if cwd and cwd != str(project_dir / s["rel_path"]).rstrip("/.") else ""
+        print(f"    {label}: {s['file_count']} files{suffix}")
 
 
 def _ensure_backup():
@@ -234,13 +306,43 @@ def _mark_imported():
 
 
 def _extract_into(tar: tarfile.TarFile, members, prefix: str, dest_root: Path):
+    """Extract members under dest_root, stripping `prefix` from each name.
+    Preserves symlinks, file permissions, and rejects path-traversal entries."""
+    dest_root_resolved = dest_root.resolve()
     dest_root.mkdir(parents=True, exist_ok=True)
     for m in members:
         rel = m.name[len(prefix):]
-        dest = dest_root / rel
+        if not rel:
+            continue
+        rel_path = Path(rel)
+        if rel_path.is_absolute() or ".." in rel_path.parts:
+            sys.stderr.write(f"  warning: skipped suspicious path {m.name!r}\n")
+            continue
+        dest = dest_root / rel_path
+        try:
+            dest.parent.resolve().relative_to(dest_root_resolved)
+        except ValueError:
+            sys.stderr.write(f"  warning: skipped path escaping dest: {m.name!r}\n")
+            continue
         dest.parent.mkdir(parents=True, exist_ok=True)
-        with tar.extractfile(m) as src, open(dest, "wb") as dst:
-            shutil.copyfileobj(src, dst)
+
+        if m.issym():
+            if dest.is_symlink() or dest.exists():
+                dest.unlink()
+            os.symlink(m.linkname, dest)
+        elif m.islnk():
+            sys.stderr.write(f"  note: hardlink {m.name!r} skipped\n")
+        elif m.isfile():
+            with tar.extractfile(m) as src, open(dest, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            try:
+                os.chmod(dest, m.mode & 0o7777)
+            except OSError:
+                pass
+
+
+def _is_extractable(m: tarfile.TarInfo) -> bool:
+    return m.isfile() or m.issym() or m.islnk()
 
 
 def _rewrite_jsonl_cwd(meta_dir: Path, new_cwd: str) -> int:
@@ -278,50 +380,77 @@ def _rewrite_jsonl_cwd(meta_dir: Path, new_cwd: str) -> int:
 
 def _import_global(tar: tarfile.TarFile):
     members = [m for m in tar.getmembers()
-               if m.isfile() and m.name != MANIFEST_NAME and m.name.startswith("home/")]
+               if _is_extractable(m) and m.name != MANIFEST_NAME and m.name.startswith("home/")]
     _ensure_backup()
     _extract_into(tar, members, "home/", HOME_CLAUDE)
     _mark_imported()
-    print(f"imported global: {len(members)} files into {HOME_CLAUDE}")
+    print(f"imported global: {len(members)} entries into {HOME_CLAUDE}")
+
+
+def _safe_basename(raw: str) -> str:
+    """Reject anything that isn't a single, plain directory name."""
+    if not raw or raw in (".", "..") or "/" in raw or "\\" in raw or raw.startswith("."):
+        sys.exit(f"error: refusing import: invalid source_basename {raw!r}")
+    return raw
+
+
+def _safe_rel(raw: str):
+    """Validate a manifest-declared subproject rel_path. Returns Path or None."""
+    if not raw or raw == ".":
+        return None
+    p = Path(raw)
+    if p.is_absolute() or ".." in p.parts:
+        sys.stderr.write(f"  warning: subproject {raw!r} has invalid rel_path; skipped\n")
+        return None
+    return p
 
 
 def _import_folder(tar: tarfile.TarFile, manifest: dict):
-    basename = manifest.get("source_basename") or "imported-project"
+    basename = _safe_basename(manifest.get("source_basename") or "imported-project")
     project_dir = (Path.cwd() / basename).resolve()
+    if project_dir.parent != Path.cwd().resolve():
+        sys.exit(f"error: refusing import: {project_dir} is not a child of {Path.cwd()}")
     if project_dir.exists():
         sys.exit(f"error: {project_dir} already exists. cd to a different directory or remove it first.")
 
-    src_members = [m for m in tar.getmembers() if m.isfile() and m.name.startswith("source/")]
-    root_meta = [m for m in tar.getmembers() if m.isfile() and m.name.startswith("metadata/")]
-    sub_groups = {}
-    for m in tar.getmembers():
-        if not m.isfile() or not m.name.startswith("metadata-projects/"):
+    members = tar.getmembers()
+    src_members = [m for m in members if _is_extractable(m) and m.name.startswith("source/")]
+    root_meta = [m for m in members if _is_extractable(m) and m.name.startswith("metadata/")]
+
+    sub_jobs = []
+    for s in manifest.get("subprojects", []) or []:
+        rel = _safe_rel(s.get("rel_path", ""))
+        if rel is None:
             continue
-        rest = m.name[len("metadata-projects/"):]
-        rel, _, tail = rest.partition("/")
-        if not tail:
-            continue
-        sub_groups.setdefault(rel, []).append(m)
+        prefix = f"metadata-projects/{rel.as_posix()}/"
+        sub_members = [m for m in members if _is_extractable(m) and m.name.startswith(prefix)]
+        if sub_members:
+            sub_jobs.append((rel, prefix, sub_members))
 
     project_dir.mkdir(parents=True)
     _extract_into(tar, src_members, "source/", project_dir)
-    print(f"imported folder: {project_dir}  ({len(src_members)} source files)")
+    print(f"imported folder: {project_dir}  ({len(src_members)} source entries)")
 
-    if root_meta or sub_groups:
+    if root_meta or sub_jobs:
         _ensure_backup()
         if root_meta:
             meta_dir = HOME_CLAUDE / "projects" / encode_project_dir(project_dir)
             _extract_into(tar, root_meta, "metadata/", meta_dir)
             n = _rewrite_jsonl_cwd(meta_dir, str(project_dir))
             extra = f", rewrote cwd in {n} entries" if n else ""
-            print(f"  metadata: {meta_dir}  ({len(root_meta)} files{extra})")
-        for rel, members in sub_groups.items():
+            print(f"  metadata: {meta_dir}  ({len(root_meta)} entries{extra})")
+        for rel, prefix, sub_members in sub_jobs:
             sub_path = (project_dir / rel).resolve()
+            try:
+                sub_path.relative_to(project_dir)
+            except ValueError:
+                sys.stderr.write(f"  warning: subproject {rel.as_posix()!r} escapes project; skipped\n")
+                continue
             meta_dir = HOME_CLAUDE / "projects" / encode_project_dir(sub_path)
-            _extract_into(tar, members, f"metadata-projects/{rel}/", meta_dir)
+            _extract_into(tar, sub_members, prefix, meta_dir)
             n = _rewrite_jsonl_cwd(meta_dir, str(sub_path))
             extra = f", rewrote cwd in {n} entries" if n else ""
-            print(f"  metadata: {meta_dir}  ({len(members)} files{extra}, project={basename}/{rel})")
+            print(f"  metadata: {meta_dir}  ({len(sub_members)} entries{extra}, project={basename}/{rel.as_posix()})")
         _mark_imported()
 
 
@@ -332,12 +461,21 @@ def cmd_import(args):
 
     with tarfile.open(archive, "r:*") as tar:
         try:
-            mf = json.loads(tar.extractfile(tar.getmember(MANIFEST_NAME)).read())
+            raw = tar.extractfile(tar.getmember(MANIFEST_NAME)).read()
         except KeyError:
             sys.exit("error: archive missing manifest — not a claude-code-sync file?")
+        try:
+            mf = json.loads(raw)
+        except (json.JSONDecodeError, ValueError) as e:
+            sys.exit(f"error: manifest is not valid JSON: {e}")
+        if not isinstance(mf, dict):
+            sys.exit("error: manifest is not an object")
 
         scope = mf.get("scope")
-        print(f"archive: {mf.get('source_user')}@{mf.get('source_host')}  created {mf.get('created_at')}  scope={scope}")
+        user = mf.get("source_user", "?")
+        host = mf.get("source_host", "?")
+        created = mf.get("created_at", "?")
+        print(f"archive: {user}@{host}  created {created}  scope={scope}")
         if scope == "global":
             _import_global(tar)
         elif scope == "folder":
