@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+*.pyo
+claude-code-sync-*.tar.gz
+.claude.bak/
