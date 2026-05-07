@@ -243,6 +243,39 @@ def _extract_into(tar: tarfile.TarFile, members, prefix: str, dest_root: Path):
             shutil.copyfileobj(src, dst)
 
 
+def _rewrite_jsonl_cwd(meta_dir: Path, new_cwd: str) -> int:
+    """Rewrite the per-line 'cwd' field in every *.jsonl under meta_dir so
+    `claude --resume` (which filters sessions by cwd) finds them on the new
+    machine. Returns number of lines changed."""
+    changed = 0
+    for f in meta_dir.glob("*.jsonl"):
+        try:
+            text = f.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        out_lines = []
+        file_changed = False
+        for line in text.splitlines():
+            if not line.strip():
+                out_lines.append(line)
+                continue
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                out_lines.append(line)
+                continue
+            if isinstance(d, dict) and "cwd" in d and d["cwd"] != new_cwd:
+                d["cwd"] = new_cwd
+                out_lines.append(json.dumps(d, ensure_ascii=False))
+                file_changed = True
+                changed += 1
+            else:
+                out_lines.append(line)
+        if file_changed:
+            f.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    return changed
+
+
 def _import_global(tar: tarfile.TarFile):
     members = [m for m in tar.getmembers()
                if m.isfile() and m.name != MANIFEST_NAME and m.name.startswith("home/")]
@@ -279,12 +312,16 @@ def _import_folder(tar: tarfile.TarFile, manifest: dict):
         if root_meta:
             meta_dir = HOME_CLAUDE / "projects" / encode_project_dir(project_dir)
             _extract_into(tar, root_meta, "metadata/", meta_dir)
-            print(f"  metadata: {meta_dir}  ({len(root_meta)} files)")
+            n = _rewrite_jsonl_cwd(meta_dir, str(project_dir))
+            extra = f", rewrote cwd in {n} entries" if n else ""
+            print(f"  metadata: {meta_dir}  ({len(root_meta)} files{extra})")
         for rel, members in sub_groups.items():
             sub_path = (project_dir / rel).resolve()
             meta_dir = HOME_CLAUDE / "projects" / encode_project_dir(sub_path)
             _extract_into(tar, members, f"metadata-projects/{rel}/", meta_dir)
-            print(f"  metadata: {meta_dir}  ({len(members)} files, project={basename}/{rel})")
+            n = _rewrite_jsonl_cwd(meta_dir, str(sub_path))
+            extra = f", rewrote cwd in {n} entries" if n else ""
+            print(f"  metadata: {meta_dir}  ({len(members)} files{extra}, project={basename}/{rel})")
         _mark_imported()
 
 
